@@ -1456,7 +1456,7 @@ return;
 
 list.innerHTML = adminBookings
 .sort((a, b) => {
-const dateCompare = (a.date || "").localeCompare(b.date || "");
+const dateCompare = (b.date || "").localeCompare(a.date || "");
 if (dateCompare !== 0) return dateCompare;
 
 const professorCompare = (a.professor || "").localeCompare(b.professor || "");
