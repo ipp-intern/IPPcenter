@@ -412,7 +412,7 @@ font-size: 14px;
 
 .cancel-btn,
 .delete-btn {
-padding: 12px 15px;
+    padding: 12px 15px;
 background: #ff6b6b;
 color: white;
 border: none;
@@ -828,6 +828,7 @@ width: 100%;
 </div>
 </div>
 
+
 <button class="add-btn" onclick="addUnavailableTime()">➕ 추가</button>
 <div id="unavailableList" style="margin-top:20px;"></div>
 </div>
@@ -925,10 +926,11 @@ width: 100%;
 
 <div class="form-group">
 <label>날짜 선택 (비워두면 전체 예약 표시)</label>
-<input type="date" id="adminDate" onchange="loadAdminBookings()">
+<input type="date" id="adminDate" onchange="refreshList()">
 <button class="add-btn" onclick="showAllAdminBookings()" style="margin-top:10px;">전체 예약 목록 보기</button>
 </div>
 
+<button id="moreBookings" class="add-btn" hidden onclick="refreshList(true)">더 보기 (30건)</button>
 <div id="adminBookingsList" class="booking-list" style="margin-top:20px;">
 <p style="text-align:center;color:#999;">전체 예약 목록 또는 날짜를 선택하세요.</p>
 </div>
@@ -962,7 +964,7 @@ updateDoc,
 doc,
 query,
 where,
-onSnapshot
+onSnapshot, orderBy, limit, startAfter
 } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js";
 
 const firebaseConfig = {
@@ -988,6 +990,7 @@ window.doc = doc;
 window.query = query;
 window.where = where;
 window.onSnapshot = onSnapshot;
+Object.assign(window, {orderBy, limit, startAfter});
 
 console.log("Firebase 연결 완료");
 </script>
@@ -1049,35 +1052,48 @@ function isPastDate(dateString) {
     return dateString < getLocalDateString(new Date());
 }
 
-function initRealtimeListeners() {
-if (!window.db) return;
-
-window.onSnapshot(window.collection(window.db, "bookings"), snapshot => {
-bookingsCache = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
-initSchedule();
-if (currentAdmin) {
-initAdminSchedule();
-loadAdminBookings();
+// Scoped listeners: only the visible calendar is subscribed.
+let stops=[], generation=0, ready=false, scopeKey="", listRows=[], cursor=null, listBusy=false, listVersion=0;
+const activeTab=()=>document.querySelector('.tab-content.active')?.id;
+const eq=(k,v)=>window.where(k,"==",v);
+const range=(d)=>{const e=new Date(d);e.setDate(e.getDate()+6);return [window.where("date",">=",getLocalDateString(d)),window.where("date","<=",getLocalDateString(e))];};
+const profFilter=()=>currentAdmin.id==="ipp"?[]:[eq("professor",currentAdmin.name)];
+const q=(name,filters)=>window.query(window.collection(window.db,name),...filters);
+const rows=s=>s.docs.map(d=>({id:d.id,...d.data()}));
+async function fetchRows(name,filters){return rows(await window.getDocs(q(name,filters)));}
+function stopScope(){generation++;stops.forEach(f=>f());stops=[];scopeKey="";ready=false;bookingsCache=[];unavailableCache=[];recurringUnavailableCache=[];}
+function initRealtimeListeners(){
+ if(!window.db)return;
+ const admin=activeTab()==="professorLogin"&&currentAdmin;
+ const student=activeTab()==="booking"&&hasPrivacyConsent()&&document.getElementById("professor").value;
+ const key=admin?"a"+currentAdmin.id+getLocalDateString(adminWeekStart):student?"s"+student+getLocalDateString(currentWeekStart):"";
+ if(key&&key===scopeKey)return;
+ stopScope();scopeKey=key;selectedSlot=null;document.getElementById("submitBtn").disabled=true;
+ if(!key){if(activeTab()==="booking")initSchedule();return;}
+ const g=generation, filters=admin?profFilter():[eq("professor",student)], dates=range(admin?adminWeekStart:currentWeekStart);
+ const jobs=[["bookings",[...filters,...dates],v=>bookingsCache=v]];
+ if(!admin||currentAdmin.id!=="ipp")jobs.push(["unavailableTimes",[...filters,...(admin?[]:dates)],v=>unavailableCache=v],["recurringUnavailable",filters,v=>recurringUnavailableCache=v]);
+ let remaining=jobs.length;const seen=new Set();
+ const render=()=>{if(admin){initAdminSchedule();loadUnavailableList();loadRecurringUnavailableList();}else initSchedule();};
+ render();
+ jobs.forEach(([name,f,save])=>stops.push(window.onSnapshot(q(name,f),snap=>{
+ if(g!==generation)return;save(rows(snap));if(!seen.has(name)){seen.add(name);remaining--;}
+ ready=remaining===0;render();
+ },err=>{if(g!==generation)return;stopScope();render();(admin?showAdminAlert:showAlert)("error","조회 실패: "+err.message);} )));
 }
-});
-
-window.onSnapshot(window.collection(window.db, "unavailableTimes"), snapshot => {
-unavailableCache = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
-initSchedule();
-if (currentAdmin) {
-initAdminSchedule();
-loadUnavailableList();
-}
-});
-
-window.onSnapshot(window.collection(window.db, "recurringUnavailable"), snapshot => {
-recurringUnavailableCache = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
-initSchedule();
-if (currentAdmin) {
-initAdminSchedule();
-loadRecurringUnavailableList();
-}
-});
+async function refreshList(more=false){
+ if(!currentAdmin||!window.db)return;
+ if(more&&listBusy)return;
+ const version=++listVersion;listBusy=true;
+ if(!more){cursor=null;listRows=[];document.getElementById("adminBookingsList").textContent="조회 중...";}
+ const button=document.getElementById("moreBookings");button.disabled=true;button.hidden=true;
+ try{
+ const date=document.getElementById("adminDate").value;
+ const filters=[...profFilter(),...(date?[eq("date",date)]:[]),window.orderBy("date","desc"),window.orderBy("professor"),window.orderBy("time"),...(cursor?[window.startAfter(cursor)]:[]),window.limit(30)];
+ const snap=await window.getDocs(q("bookings",filters));if(version!==listVersion||!currentAdmin)return;
+ listRows.push(...rows(snap));cursor=snap.docs.at(-1)||cursor;loadAdminBookings();button.hidden=snap.size<30;
+ }catch(e){if(version===listVersion)document.getElementById("adminBookingsList").textContent="조회 실패: "+e.message;}
+ finally{if(version===listVersion){listBusy=false;button.disabled=false;}}
 }
 
 function hasPrivacyConsent() {
@@ -1102,9 +1118,14 @@ initSchedule();
 } else {
 submitBtn.disabled = !selectedSlot;
 }
+initRealtimeListeners();
 }
 
+let submitting=false;
 async function submitBooking() {
+if(submitting)return;
+submitting=true;
+try {
 if (!hasPrivacyConsent()) {
 showAlert("error", "개인정보 수집 및 이용에 동의해야 상담을 신청할 수 있습니다.");
 return;
@@ -1135,7 +1156,13 @@ if (isPastDate(selectedSlot.date)) {
     return;
 }
 
-const alreadyBooked = bookingsCache.some(b =>
+if (!ready) { showAlert("error", "시간표 조회 완료 후 신청하세요."); return; }
+const slot = {...selectedSlot};
+try {
+const [fresh, blocked, recurring] = await Promise.all([fetchRows("bookings",[eq("professor",professor),eq("date",slot.date),eq("time",slot.time)]),fetchRows("unavailableTimes",[eq("professor",professor),eq("date",slot.date)]),fetchRows("recurringUnavailable",[eq("professor",professor)])]);
+if (!hasPrivacyConsent() || selectedSlot?.date!==slot.date || selectedSlot?.time!==slot.time || document.getElementById("professor").value!==professor || isPastDate(slot.date)) return;
+if (blocked.some(u=>u.times?.includes(slot.time)) || recurring.some(u=>u.dayOfWeek===(new Date(slot.date+"T12:00:00").getDay()+6)%7 && u.times?.includes(slot.time))) {showAlert("error","예약 불가 시간입니다.");return;}
+const alreadyBooked = fresh.some(b =>
 b.professor === professor &&
 b.date === selectedSlot.date &&
 b.time === selectedSlot.time &&
@@ -1148,7 +1175,6 @@ initSchedule();
 return;
 }
 
-try {
 await window.addDoc(window.collection(window.db, "bookings"), {
 professor,
 studentId,
@@ -1163,7 +1189,7 @@ rejectionReason: "",
 createdAt: new Date().toISOString()
 });
 
-showBookingCompleteModal(selectedSlot.date, selectedSlot.time, professor);
+showBookingCompleteModal(slot.date, slot.time, professor);
 
 document.querySelectorAll('input[name="privacyConsent"]').forEach(radio => { radio.checked = false; });
 updatePrivacyConsent();
@@ -1184,9 +1210,10 @@ initSchedule();
 } catch (error) {
 showAlert("error", "Firebase 오류: " + error.message);
 }
+} finally {submitting=false;}
 }
 
-function searchMyBookings() {
+async function searchMyBookings() {
 const studentId = document.getElementById("searchStudentId").value.trim();
 
 if (!studentId) {
@@ -1194,7 +1221,9 @@ showAlert("error", "학번을 입력하세요.");
 return;
 }
 
-const myBookings = bookingsCache.filter(b => b.studentId === studentId);
+let myBookings;
+try { myBookings=await fetchRows("bookings",[eq("studentId",studentId)]); } catch(e){document.getElementById("myBookingsList").textContent="조회 실패: "+e.message;return;}
+if(document.getElementById("searchStudentId").value.trim()!==studentId)return;
 const list = document.getElementById("myBookingsList");
 
 if (myBookings.length === 0) {
@@ -1311,6 +1340,7 @@ list.innerHTML = myUnavailable
            </div>
        `).join("");
 }
+
 async function updateBookingStatus(id, status) {
 try {
 const updateData = { status };
@@ -1332,11 +1362,13 @@ updateData.rejectionReason = "";
 }
 
 await window.updateDoc(window.doc(window.db, "bookings", id), updateData);
+refreshList();
 showAdminAlert("success", status === "approved" ? "예약이 승인되었습니다." : "예약이 거절되었습니다.");
 } catch (error) {
 showAdminAlert("error", "처리 실패: " + error.message);
 }
 }
+
 async function deleteUnavailableTime(id) {
 if (!confirm("삭제하시겠습니까?")) return;
 
@@ -1434,18 +1466,7 @@ if (!currentAdmin) return;
 
 const date = document.getElementById("adminDate").value;
 
-let adminBookings;
-
-if (currentAdmin.id === "ipp") {
-adminBookings = date
-? bookingsCache.filter(b => b.date === date)
-: [...bookingsCache];
-} else {
-adminBookings = bookingsCache.filter(b =>
-b.professor === currentAdmin.name &&
-(!date || b.date === date)
-);
-}
+const adminBookings = [...listRows];
 
 const list = document.getElementById("adminBookingsList");
 
@@ -1503,10 +1524,10 @@ return `
 
 function showAllAdminBookings() {
 document.getElementById("adminDate").value = "";
-loadAdminBookings();
+refreshList();
 }
 
-function downloadWeeklyCSV() {
+async function downloadWeeklyCSV() {
 if (!currentAdmin) return;
 
 const weekStart = new Date(adminWeekStart);
@@ -1517,18 +1538,17 @@ const startStr = getLocalDateString(weekStart);
 const endStr = getLocalDateString(weekEnd);
 
 let weeklyBookings;
-
-if (currentAdmin.id === "ipp") {
-weeklyBookings = bookingsCache.filter(b =>
-b.date >= startStr && b.date <= endStr
-);
-} else {
-weeklyBookings = bookingsCache.filter(b =>
-b.professor === currentAdmin.name &&
-b.date >= startStr &&
-b.date <= endStr
-);
+try {
+weeklyBookings = await fetchRows("bookings", [
+...profFilter(),
+...range(adminWeekStart)
+]);
+} catch(e) {
+showAdminAlert("error", "CSV 조회 실패: " + e.message);
+return;
 }
+
+if (!currentAdmin) return;
 
 if (weeklyBookings.length === 0) {
 showAdminAlert("error", "이번 주 예약 데이터가 없습니다.");
@@ -1596,18 +1616,18 @@ URL.revokeObjectURL(url);
 showAdminAlert("success", "이번 주 예약 목록 CSV 파일이 다운로드되었습니다.");
 }
 
-function downloadAllCSV() {
+async function downloadAllCSV() {
 if (!currentAdmin) return;
 
 let allBookings;
-
-if (currentAdmin.id === "ipp") {
-allBookings = [...bookingsCache];
-} else {
-allBookings = bookingsCache.filter(b =>
-b.professor === currentAdmin.name
-);
+try {
+allBookings = await fetchRows("bookings", profFilter());
+} catch(e) {
+showAdminAlert("error", "CSV 조회 실패: " + e.message);
+return;
 }
+
+if (!currentAdmin) return;
 
 if (allBookings.length === 0) {
 showAdminAlert("error", "누적 예약 데이터가 없습니다.");
@@ -1654,7 +1674,6 @@ headers,
 ].map(row =>
 row.map(value => `"${String(value).replace(/"/g, '""')}"`).join(",")
 ).join("\n");
-
 const bom = "\uFEFF";
 const blob = new Blob([bom + csvContent], {
 type: "text/csv;charset=utf-8;"
@@ -1715,6 +1734,8 @@ cell.textContent = "마감";
 } else if (day >= 5 || holidays.includes(dateStr)) {
 cell.classList.add("unavailable");
 cell.textContent = holidays.includes(dateStr) ? "공휴일" : "휴무";
+} else if (!ready) {
+cell.classList.add("unavailable");cell.textContent="조회 중 / 조회 필요";
 } else {
 const booking = bookingsCache.find(b =>
 b.date === dateStr &&
@@ -1752,6 +1773,7 @@ cell.classList.add("unavailable");
 cell.textContent = "불가";
 } else {
 cell.textContent = "예약 가능";
+if(selectedSlot?.date===dateStr&&selectedSlot?.time===time){cell.classList.add("selected");cell.textContent="선택됨";}
 cell.onclick = () => selectSlot(dateStr, time, cell);
 }
 }
@@ -1783,6 +1805,7 @@ if (day >= 5 || holidays.includes(dateStr)) {
 cell.classList.add("unavailable");
 cell.textContent = holidays.includes(dateStr) ? "공휴일" : "휴무";
 } else {
+if(!ready){cell.textContent="조회 중 / 조회 필요";grid.appendChild(cell);continue;}
 let bookings;
 
 if (currentAdmin.id === "ipp") {
@@ -1858,7 +1881,7 @@ return cell;
 }
 
 function selectSlot(date, time, cell) {
-if (!hasPrivacyConsent()) return;
+if (!hasPrivacyConsent() || !ready) return;
 if (isPastDate(date)) {
     showAlert("error", "지난 날짜에는 예약할 수 없습니다.");
     return;
@@ -1879,7 +1902,7 @@ document.getElementById("submitBtn").disabled = false;
 function onProfessorChange() {
 selectedSlot = null;
 document.getElementById("submitBtn").disabled = true;
-initSchedule();
+initRealtimeListeners();
 }
 
 function adminLogin() {
@@ -1898,16 +1921,15 @@ document.getElementById("adminPanel").style.display = "block";
 document.getElementById("adminName").textContent = currentAdmin.name;
 
 updateAdminWeekHeader();
-initAdminSchedule();
-loadUnavailableList();
-loadRecurringUnavailableList();
+initRealtimeListeners();
 
 document.getElementById("adminDate").value = "";
-loadAdminBookings();
+refreshList();
 }
 
 function adminLogout() {
 currentAdmin = null;
+stopScope();listVersion++;listRows=[];cursor=null;listBusy=false;
 
 document.getElementById("loginForm").style.display = "block";
 document.getElementById("adminPanel").style.display = "none";
@@ -1925,14 +1947,8 @@ if (button) {
 button.classList.add("active");
 }
 
-if (tabName === "booking") {
-initSchedule();
-}
-
-if (tabName === "professorLogin" && currentAdmin) {
-initAdminSchedule();
-loadUnavailableList();
-}
+initRealtimeListeners();
+if(tabName==="professorLogin"&&currentAdmin)refreshList();
 }
 
 function updateWeekHeader() {
@@ -1976,7 +1992,6 @@ html += `
 header.innerHTML = html;
 document.getElementById("adminCurrentWeek").textContent = getWeekInfo(adminWeekStart);
 }
-
 function getWeekInfo(date) {
 const year = date.getFullYear();
 const month = date.getMonth() + 1;
@@ -1989,25 +2004,27 @@ return `${year}년 ${month}월 ${weekOfMonth}주차`;
 function previousWeek() {
 currentWeekStart.setDate(currentWeekStart.getDate() - 7);
 updateWeekHeader();
-initSchedule();
+selectedSlot=null;document.getElementById("submitBtn").disabled=true;
+initRealtimeListeners();
 }
 
 function nextWeek() {
 currentWeekStart.setDate(currentWeekStart.getDate() + 7);
 updateWeekHeader();
-initSchedule();
+selectedSlot=null;document.getElementById("submitBtn").disabled=true;
+initRealtimeListeners();
 }
 
 function adminPreviousWeek() {
 adminWeekStart.setDate(adminWeekStart.getDate() - 7);
 updateAdminWeekHeader();
-initAdminSchedule();
+initRealtimeListeners();
 }
 
 function adminNextWeek() {
 adminWeekStart.setDate(adminWeekStart.getDate() + 7);
 updateAdminWeekHeader();
-initAdminSchedule();
+initRealtimeListeners();
 }
 
 function showBookingCompleteModal(date, time, professor) {
@@ -2066,11 +2083,7 @@ updateWeekHeader();
 updateAdminWeekHeader();
 initSchedule();
 
-setTimeout(() => {
-if (window.db) {
 initRealtimeListeners();
-}
-}, 1000);
 };
 </script>
 </body>
